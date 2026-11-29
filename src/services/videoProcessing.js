@@ -770,6 +770,25 @@ async function downloadDriveFile({
     headers = { Referer: "https://easyt.online/" };
   }
   let res = await fetch(url, { headers });
+  // Drive turns a busy minute away with 403 rateLimitExceeded (or 429 /
+  // 5xx) even on a valid token: the per-minute quota belongs to the OAuth
+  // client, not to us (rclone's shared client hit it on lesson 2 of «لماذا
+  // لا يشتري العملاء؟», 2026-11-29). Google's answer is backoff and retry,
+  // so wait and ask again (~4 min in all) before failing the lesson.
+  for (let attempt = 0; !res.ok && !headers.Referer && attempt < 8; attempt++) {
+    const why = await res.text().catch(() => "");
+    const busy =
+      res.status === 429 ||
+      res.status >= 500 ||
+      (res.status === 403 && /rate ?limit/i.test(why));
+    if (!busy) {
+      throw new Error(`Drive download failed: ${res.status}`);
+    }
+    await new Promise((r) =>
+      setTimeout(r, Math.min(60_000, 2_000 * 2 ** attempt) + Math.random() * 1_000),
+    );
+    res = await fetch(url, { headers });
+  }
   // Google sometimes 403s the API-key download from Render's IP while the
   // same file still downloads fine elsewhere (Excel course 2026-10-07: 22
   // lessons passed, the last 7 got 403 on every retry). A folder shared
