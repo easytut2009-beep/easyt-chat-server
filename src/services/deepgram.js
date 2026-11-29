@@ -6,8 +6,7 @@
        waiting for Bunny encoding to finish so Deepgram can pull from
        the CDN) would cost minutes per video.
      • Pulling audio from `<finalPath>` AFTER the smart-concat means
-       the intro is already prepended, so Deepgram's word-level
-       timestamps line up with the Bunny-served video — no offset
+       Deepgram's word-level timestamps line up with the Bunny-served video — no offset
        gymnastics later. Founder rule 2026-05-08.
 
    Pipeline:

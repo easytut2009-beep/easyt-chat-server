@@ -1,22 +1,19 @@
 /* ══════════════════════════════════════════════════════════
-   videoProcessing.js — FFmpeg-based silence trim + intro concat
+   videoProcessing.js — the Drive course pipeline's FFmpeg work
 
    Used by the new-from-drive course-creation pipeline. The Vercel
-   side hands us a Drive file id + an optional intro Bunny GUID. We:
+   side hands us a Drive file id + the fixed recipe of every course
+   from outside CourseLina (founder 2026-11-29). We:
      1. Stream-download the file from Drive into /tmp.
      2. Run silencedetect to find true leading + trailing silence
         (not interstitial pauses — we keep those).
      3. Trim the file with `-c copy` (stream copy, fast).
-     4. Probe the trimmed file's exact codec params.
-     5. Build a 1-second tail clip (last frame held + fade) re-encoded
-        to match those params.
-     6. (Optional) Stream-download the intro from Bunny + re-encode
-        it to match those params.
-     7. SMART CONCAT: stream-copy the trimmed main + bit-copy intro
-        and tail (they were already produced to match) via the concat
-        demuxer with `-c copy`. The 30-min main body never re-encodes,
-        so total encode time is bounded by intro+tail length (~17 s)
-        regardless of the lecture's duration.
+     4. Clean + level the speech (DeepFilterNet + loudnorm).
+     5. Burn our watermark + logo and the warning strip at a random
+        second (one full re-encode to 1920×1080 8-bit High).
+     6. Build a 1-second tail clip (last frame held + fade) encoded to
+        match the main's params.
+     7. SMART CONCAT: stream-copy main + tail via the concat demuxer.
      8. FALLBACK CONCAT: if the main is HEVC, VFR, has avc3-inline
         params, non-AAC audio, or an exotic H.264 profile we can't
         reproduce, full-re-encode every segment to a fixed standard
@@ -24,20 +21,13 @@
      9. Hand the final file off to bunnyTus for upload.
     10. Clean up /tmp.
 
+   No intro: it was dropped for good on 2026-11-29.
+
    Founder rule (2026-05-07): silence trim only kills TRUE leading +
    trailing silence (the dead space before the speaker starts and
    after the last word). Speech pauses inside the lecture are
    preserved. Last-frame hold + fade-out emulate the founder's
-   original Adobe montage outro. Logo + watermark are baked into
-   the Bunny library settings; we don't add them here.
-
-   Smart-concat upgrade (2026-05-07): the previous pipeline re-encoded
-   every segment to a fixed 1080p30 standard before concat, so a 30-
-   minute lecture spent ~10 minutes re-encoding the main body before
-   merging — long enough to exceed the upstream poll budget and OOM
-   on Render Starter. The new pipeline re-encodes only the intro +
-   tail (combined ~18 s), then bit-copies the main body via concat
-   demuxer. Encode time is now constant in main-video length.
+   original Adobe montage outro.
    ══════════════════════════════════════════════════════════ */
 
 "use strict";
@@ -64,13 +54,6 @@ const { ensureDeepFilter, denoiseVideoAudio } = require("./audioEnhance");
 // aspect-ratio preservation). Founder rule 2026-06-16.
 const WATERMARK_WIDTH = 1920;
 const WATERMARK_HEIGHT = 1080;
-
-// The Bunny pull zone rejects token-signed requests that arrive with NO
-// Referer header (browsers send one → student playback works; a bare
-// server-side fetch 403s). Pinned to the EXACT literal the Vercel intro
-// probe sends so the probe (200) and the real download never disagree —
-// don't derive it from an env var that could drift off the probe's value.
-const BUNNY_FETCH_REFERER = "https://easyt.online/";
 
 // Silence detection — the previous values (-35 dB, 0.5 s) were too
 // aggressive: lecturer pauses 1-2s mid-sentence at -40 dB got flagged
@@ -128,11 +111,9 @@ async function probeDurationSeconds(file) {
 /* ─── ffprobe full stream params (smart-concat) ──────────────────
  *
  * Returns codec/profile/level/fps/timebase/pix_fmt/audio params so
- * the smart-concat path can re-encode the intro + tail to MATCH the
- * main video exactly, then stream-copy the main body untouched. This
- * is the "smart rendering" pattern used by NLEs and ad-stitching
- * pipelines: re-encode only the boundaries (~17s + 1s), bit-copy the
- * 30-min middle. Encoding time becomes O(intro+tail), not O(main).
+ * the smart-concat path can encode the tail to MATCH the main video
+ * exactly, then stream-copy the main body untouched ("smart rendering":
+ * encode only the 1s boundary, bit-copy the long middle).
  */
 async function probeStreamParams(file) {
   const { stdout } = await runProcess(ffprobePath, [
@@ -194,7 +175,7 @@ function isVariableFramerate(params) {
  *  fallback instead of smart-concat, or null if smart-concat is safe.
  *
  *  Smart-concat needs all segments to share codec/profile/audio-codec
- *  exactly. The intro + tail are re-encoded to match the main, but if
+ *  exactly. The tail is encoded to match the main, but if
  *  the main's params land outside what the matched-encode flags can
  *  produce (HEVC, VFR, avc3-inline-params, non-AAC audio, exotic
  *  profile not in the map), we bail out and full-re-encode everything. */
@@ -512,7 +493,7 @@ async function buildTailClip(sourceFile, outputFile, target) {
   // The encode params come from the MAIN video (target) so this
   // clip can be stream-copy-concatenated to the main without re-
   // encoding the main itself. That's the smart-concat principle:
-  // re-encode only the boundary segments (intro + tail), bit-copy
+  // re-encode only the boundary segment (the tail), bit-copy
   // the long middle.
   const totalSeconds = TAIL_HOLD_SECONDS + TAIL_FADE_SECONDS;
   const fadeStart = TAIL_HOLD_SECONDS;
@@ -685,20 +666,15 @@ async function runConcatDemuxer(segments, listFile, outputFile) {
 
 /** SMART CONCAT — the fast path.
  *
- *  Re-encodes ONLY the intro (~17 s) and tail (~1 s) to match the main
- *  video's exact codec params, then bit-copies the entire main body
- *  via the concat demuxer with `-c copy`. A 30-min main video adds ~0
- *  seconds of encode time — only the boundary clips are re-encoded.
+ *  Re-encodes ONLY the tail (~1 s) to match the main video's exact codec
+ *  params (unless it was already built against them), then bit-copies the
+ *  entire main body via the concat demuxer with `-c copy`. A 30-min main
+ *  video adds ~0 seconds of encode time.
  *
  *  Caller must pass `target` produced by buildMatchedEncodeArgs() on
- *  the main video. The intro file (already downloaded) and the tail
- *  file (already built) get re-encoded against `target`. The main
- *  file is stream-copied as-is (caller already trimmed it via
- *  trimStreamCopy, which is a `-c copy` operation).
+ *  the main video. The main file is stream-copied as-is.
  */
 async function smartConcat({
-  introFile,
-  introNeedsReencode, // intro arrives with arbitrary params from Bunny
   mainFile,
   tailFile,
   tailAlreadyMatched, // tail is built post-target so it's already matched
@@ -706,24 +682,8 @@ async function smartConcat({
   workDir,
   target,
 }) {
-  const segments = [];
+  const segments = [mainFile];
   const cleanups = [];
-
-  if (introFile) {
-    if (introNeedsReencode) {
-      const introNorm = path.join(
-        workDir,
-        `intro-norm-${crypto.randomBytes(3).toString("hex")}.mp4`,
-      );
-      await reencodeToMatch(introFile, introNorm, target);
-      segments.push(introNorm);
-      cleanups.push(introNorm);
-    } else {
-      segments.push(introFile);
-    }
-  }
-
-  segments.push(mainFile);
 
   if (tailFile) {
     if (tailAlreadyMatched) {
@@ -854,102 +814,10 @@ async function downloadDriveFile({
   return destPath;
 }
 
-/* ─── Bunny signed URL (matches Vercel signing) ──────────────── */
-
-function signBunnyUrl(host, path_, key, ttlSec = 3600) {
-  const expires = Math.floor(Date.now() / 1000) + ttlSec;
-  const hash = crypto
-    .createHash("sha256")
-    .update(key + path_ + expires)
-    .digest("base64")
-    .replace(/=+$/, "")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_");
-  return `https://${host}${path_}?token=${hash}&expires=${expires}`;
-}
-
-/* Bunny Stream "directory" token auth — the EXACT scheme the website's
- * proven player signer uses (lib/bunny/signedPlayback.ts). The pull zone
- * validates a token computed over the video DIRECTORY (/{guid}/) plus the
- * token_path param, NOT the bare file path — so the simple signBunnyUrl
- * above 403s. token_path=/{guid}/ authorizes any single file directly
- * under it (play_720p.mp4 etc.). We deliberately download the MP4 (one
- * file) rather than HLS: ffmpeg does NOT propagate the token query to the
- * child variant playlists / segments, so an HLS pull 403s on the first
- * child even though the master m3u8 itself is authorized.
- *
- *   tokenPath = "/" + guid + "/"
- *   hashInput = key + tokenPath + expires + "token_path=" + tokenPath
- *   token     = base64url(sha256(hashInput))
- *   url       = .../{guid}/<file>?token=..&token_path=<enc>&expires=..
- */
-function signBunnyDirUrl(host, guid, file, key, ttlSec = 3600) {
-  const tokenPath = `/${guid}/`;
-  const expires = Math.floor(Date.now() / 1000) + Math.max(60, ttlSec);
-  const paramData = `token_path=${tokenPath}`;
-  const token = crypto
-    .createHash("sha256")
-    .update(key + tokenPath + expires + paramData)
-    .digest("base64")
-    .replace(/=+$/, "")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_");
-  const u = new URL(`https://${host}/${guid}/${file}`);
-  u.searchParams.set("token", token);
-  u.searchParams.set("token_path", tokenPath);
-  u.searchParams.set("expires", String(expires));
-  return u.toString();
-}
-
-async function downloadBunnyVideo({
-  cdnHost,
-  bunnyVideoId,
-  tokenKey,
-  destPath,
-}) {
-  // Fetch the intro as a single MP4 file (play_720p.mp4). Two things the
-  // pull zone requires, both learned the hard way (2026-06-16):
-  //   1. directory-token signing (signBunnyDirUrl) — the simple path token
-  //      403s; this matches the website's signBunnyPlaybackUrl exactly.
-  //   2. a Referer header — the zone rejects token'd requests that arrive
-  //      with NO referer (browsers send one, so student playback works; a
-  //      bare server fetch 403s). Any plausible referer is accepted.
-  // MP4 (not HLS) because it's ONE authorized file — an HLS pull would 403
-  // on the child variant playlists (ffmpeg doesn't carry the token to them).
-  const file = "play_720p.mp4";
-  const url = tokenKey
-    ? signBunnyDirUrl(cdnHost, bunnyVideoId, file, tokenKey)
-    : `https://${cdnHost}/${bunnyVideoId}/${file}`;
-  const res = await fetch(url, { headers: { Referer: BUNNY_FETCH_REFERER } });
-  if (!res.ok || !res.body) {
-    throw new Error(`Bunny intro download failed: ${res.status}`);
-  }
-  const fileStream = fs.createWriteStream(destPath);
-  await new Promise(async (resolve, reject) => {
-    fileStream.on("error", reject);
-    fileStream.on("finish", resolve);
-    try {
-      const reader = res.body.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!fileStream.write(value)) {
-          await new Promise((r) => fileStream.once("drain", r));
-        }
-      }
-      fileStream.end();
-    } catch (e) {
-      reject(e);
-    }
-  });
-  return destPath;
-}
-
 /* ─── Watermark download + burn ─────────────────────────────── */
 
 /** Stream a public HTTP file (the watermark PNG on Bunny storage) to
- *  disk. Kept separate from downloadBunnyVideo because the watermark is
- *  a plain unsigned CDN object, not a token-signed Bunny stream. */
+ *  disk. The watermark is a plain unsigned CDN object. */
 async function downloadHttpFile(url, destPath) {
   // Second layer (the website already allowlists before dispatch): only
   // ever fetch an https Bunny-CDN object, never an arbitrary host. Guards
@@ -1190,8 +1058,8 @@ function buildBurnGraph({ watermarkFile, strip, pixFmt }) {
  *  concat normalizer) then the transparent PNG (also scaled to
  *  1920×1080) is composited on top. This is a full re-encode of the main
  *  body — unavoidable once we change pixels — so we standardize to an
- *  8-bit High/yuv420p/AAC output. The tail + intro are later re-encoded
- *  to MATCH this output's probed params, then stream-copy-concatenated.
+ *  8-bit High/yuv420p/AAC output. The tail is later encoded to MATCH
+ *  this output's probed params, then stream-copy-concatenated.
  *
  *  `copyAudio` is true when the input already carries the clean AAC track
  *  from the denoise mux (we don't want to re-encode it a second time);
@@ -1317,11 +1185,7 @@ async function muxCleanAudio(inputVideo, cleanWav, outputFile) {
 async function processLecture({
   driveFileId,
   driveAccessToken,
-  introBunnyVideoId, // optional
-  introBunnyCdnHost, // optional
-  introBunnyTokenKey, // optional
   applySilenceTrim,
-  applyIntroConcat,
   applyDenoise, // optional — DeepFilterNet speech denoise on the body
   applyWatermark, // optional — burn the full-frame watermark on the body
   watermarkUrl, // optional — public PNG URL; required when applyWatermark
@@ -1336,10 +1200,9 @@ async function processLecture({
   const watermarkPng = path.join(workDir, "watermark.png");
   const watermarkedPath = path.join(workDir, "watermarked.mp4");
   const tailPath = path.join(workDir, "tail.mp4");
-  const introPath = path.join(workDir, "intro.mp4");
   const finalPath = path.join(workDir, "final.mp4");
 
-  console.log(`[processLecture] start: drive=${driveFileId} intro=${introBunnyVideoId ?? "none"} workDir=${workDir}`);
+  console.log(`[processLecture] start: drive=${driveFileId} workDir=${workDir}`);
 
   // 1. Download from Drive
   await downloadDriveFile({
@@ -1375,12 +1238,10 @@ async function processLecture({
   const trimmedDuration = await probeDurationSeconds(trimmedPath);
   console.log(`[processLecture] trimmed: dur=${trimmedDuration.toFixed(2)}s`);
 
-  // 3b. Denoise + watermark the BODY (founder rule 2026-06-16). Both run
-  //     on the trimmed main BEFORE the intro is concatenated, so the
-  //     intro stays clean — its music must not pass through the speech
-  //     denoiser, and it must carry no watermark. Each step is optional
-  //     and independently gated; when both are off, processedPath stays
-  //     the trimmed file and the flow is byte-for-byte the old behaviour.
+  // 3b. Denoise + watermark the trimmed main (founder rules 2026-06-16
+  //     and 2026-11-29). Each step is gated by the website's switch (always
+  //     on since the fixed recipe); when both are off, processedPath stays
+  //     the trimmed file.
   let processedPath = trimmedPath;
 
   // Denoise: extract → DeepFilterNet (-D) → highpass+loudnorm → mux back
@@ -1416,7 +1277,7 @@ async function processLecture({
       ...buildMatchedEncodeArgs(srcParams),
       // Standardize to 8-bit High no matter the source profile — we're
       // re-encoding the whole body anyway, and an exotic source profile
-      // (High 10, etc.) would later break the matched intro/tail encode.
+      // (High 10, etc.) would later break the matched tail encode.
       profile: "high",
       level: "4.0",
       pixFmt: "yuv420p",
@@ -1441,7 +1302,7 @@ async function processLecture({
   const processedDuration = await probeDurationSeconds(processedPath);
 
   // 4. Probe the processed main's codec params so smart-concat can
-  //    re-encode the intro + tail to match (then stream-copy the
+  //    build the tail to match (then stream-copy the
   //    main untouched). For HEVC/VFR/avc3 sources we fall back to
   //    full re-encode of all segments.
   const mainParams = await probeStreamParams(processedPath);
@@ -1481,47 +1342,11 @@ async function processLecture({
   const tailDuration = await probeDurationSeconds(tailPath);
   console.log(`[processLecture] tail: dur=${tailDuration.toFixed(2)}s`);
 
-  // 6. Optional intro download
-  let haveIntro = false;
-  if (applyIntroConcat !== false && introBunnyVideoId && introBunnyCdnHost) {
-    await downloadBunnyVideo({
-      cdnHost: introBunnyCdnHost,
-      bunnyVideoId: introBunnyVideoId,
-      tokenKey: introBunnyTokenKey,
-      destPath: introPath,
-    });
-    const introDuration = await probeDurationSeconds(introPath);
-    console.log(`[processLecture] intro downloaded: dur=${introDuration.toFixed(2)}s`);
-    haveIntro = true;
-  }
-
-  // 7. Concat — smart (boundary-only re-encode) or fallback (all)
-  const segmentDescription = `${haveIntro ? "intro+" : ""}${processedDuration.toFixed(0)}s+1s`;
-
-  if (!haveIntro) {
-    // No intro = main + tail only. Smart path still works (just
-    // fewer segments).
-    if (useSmartConcat) {
-      console.log(`[processLecture] smart concat (no intro): ${segmentDescription}`);
-      await smartConcat({
-        introFile: null,
-        introNeedsReencode: false,
-        mainFile: processedPath,
-        tailFile: tailPath,
-        tailAlreadyMatched: true,
-        outputFile: finalPath,
-        workDir,
-        target,
-      });
-    } else {
-      console.log(`[processLecture] fallback concat (no intro): ${segmentDescription}`);
-      await fallbackConcat([processedPath, tailPath], finalPath, workDir);
-    }
-  } else if (useSmartConcat) {
+  // 6. Concat main + tail — smart (tail-only encode) or fallback (all)
+  const segmentDescription = `${processedDuration.toFixed(0)}s+1s`;
+  if (useSmartConcat) {
     console.log(`[processLecture] smart concat: ${segmentDescription}`);
     await smartConcat({
-      introFile: introPath,
-      introNeedsReencode: true,
       mainFile: processedPath,
       tailFile: tailPath,
       tailAlreadyMatched: true,
@@ -1531,7 +1356,7 @@ async function processLecture({
     });
   } else {
     console.log(`[processLecture] fallback concat: ${segmentDescription}`);
-    await fallbackConcat([introPath, processedPath, tailPath], finalPath, workDir);
+    await fallbackConcat([processedPath, tailPath], finalPath, workDir);
   }
 
   const finalDuration = await probeDurationSeconds(finalPath);
@@ -1549,7 +1374,6 @@ async function processLecture({
       watermarkPng,
       watermarkedPath,
       tailPath,
-      introPath,
     ].map((p) => fsp.unlink(p).catch(() => {})),
   );
 
@@ -1581,9 +1405,8 @@ module.exports = {
   makeWorkDir,
   cleanupWorkDir,
   // Lower-level building blocks reused by the unified "معالجة الفيديو"
-  // pipeline (processLessonVideo.js), which composes trim → denoise →
-  // watermark → intro in a different order than processLecture's drive flow
-  // and skips the tail.
+  // pipeline (processLessonVideo.js): trim → denoise → watermark + strip,
+  // without processLecture's tail.
   ffmpegPath,
   ffprobePath,
   probeDurationSeconds,

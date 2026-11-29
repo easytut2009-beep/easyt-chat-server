@@ -3,7 +3,7 @@
 
    The website (Vercel) enqueues one row per lesson into the Supabase
    table `audio_processing_jobs`. This worker polls that table, claims a
-   job, and runs the unified pipeline (trim → denoise → intro):
+   job, and runs the unified pipeline (trim → denoise → watermark + strip):
 
      1. claim a queued (or stale-processing) job — serial, cap 1.
      2. ask Vercel POST /api/internal/process-video/sign {lecture_id}
@@ -135,9 +135,9 @@ async function processJob(job) {
 
   // RECLAIM SAFETY: if this row already carries a new_video_id, a prior
   // attempt already produced (and uploaded) the cleaned video but crashed
-  // around the swap. Do NOT reprocess — reprocessing would re-trim,
-  // re-denoise, and prepend the intro a SECOND time over the already-clean
-  // video (which /sign now reports as the lecture's current video). Just
+  // around the swap. Do NOT reprocess — reprocessing would re-trim and
+  // re-denoise the already-clean video (which /sign now reports as the
+  // lecture's current video). Just
   // re-confirm the swap idempotently and finish.
   if (job.new_video_id) {
     await callVercel("/api/internal/process-video/complete", {
@@ -157,11 +157,9 @@ async function processJob(job) {
   // 2) run the pipeline.
   const { guid } = await processLessonVideo({
     signedHlsUrl: sign.signed_hls_url,
-    introSignedHlsUrl: sign.intro_signed_url || null,
     watermarkUrl: sign.watermark_url || null,
     warningStrip: sign.warning_strip || null,
     applySilenceTrim: job.apply_silence_trim,
-    applyIntroConcat: job.apply_intro_concat,
     expectedDurationSeconds:
       typeof sign.expected_duration_seconds === "number"
         ? sign.expected_duration_seconds

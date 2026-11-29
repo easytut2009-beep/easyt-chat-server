@@ -71,8 +71,7 @@ const TMP_PREFIX = "transcribe-hls-";
 
 // The Bunny pull zone blocks token-signed requests that arrive with NO
 // Referer (browsers send one → playback works; a bare server-side fetch
-// 403s — BlockNoneReferrer is on). Any non-empty referer is accepted; pin
-// the same literal the rest of the pipeline (intro download) uses.
+// 403s — BlockNoneReferrer is on). Any non-empty referer is accepted.
 const BUNNY_FETCH_REFERER = "https://easyt.online/";
 
 // We transcribe from a SINGLE MP4 rendition (the library has MP4 fallback

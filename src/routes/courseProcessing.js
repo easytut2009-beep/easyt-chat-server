@@ -9,7 +9,7 @@
      GET  /api/v1/process-lecture/:tok — poll for status
 
    The body of the POST is shaped exactly to be self-contained: it
-   carries Drive credentials, the intro Bunny GUID, and target Bunny
+   carries Drive credentials, the processing switches, and target Bunny
    library credentials. We don't need a database round-trip; the
    token-based job state lives in process memory until completion.
 
@@ -359,15 +359,11 @@ async function runJob(state, body) {
       return await processLecture({
         driveFileId: body.drive_file_id,
         driveAccessToken: body.drive_access_token,
-        introBunnyVideoId: body.intro_bunny_video_id ?? null,
-        introBunnyCdnHost: body.intro_bunny_cdn_host ?? null,
-        introBunnyTokenKey: body.intro_bunny_token_key ?? null,
         applySilenceTrim: body.apply_silence_trim ?? true,
-        applyIntroConcat: body.apply_intro_concat ?? true,
-        // Founder rule 2026-06-16: clean the speech + burn the watermark
-        // on the body BEFORE the intro is concatenated. Both default OFF
-        // here so an old/partial payload never silently re-encodes; the
-        // website always sends explicit booleans + the watermark URL.
+        // Clean + level the speech and burn the watermark + strip. Both
+        // default OFF here so an old/partial payload never silently
+        // re-encodes; the website always sends them on (founder
+        // 2026-11-29: one fixed recipe, no intro).
         applyDenoise: body.apply_denoise === true,
         applyWatermark: body.apply_watermark === true,
         watermarkUrl: body.watermark_url ?? null,
@@ -414,8 +410,8 @@ async function runJob(state, body) {
     // moving on. The reason the Vercel pipeline used to wait was
     // Deepgram pulling the encoded MP4 from Bunny CDN — that hard-
     // serialized the flow. Now we transcribe locally from the same
-    // finalPath that ffmpeg just produced (intro already prepended,
-    // so timestamps line up with the eventual Bunny stream), and run
+    // finalPath that ffmpeg just produced (so timestamps line up with
+    // the eventual Bunny stream), and run
     // it in parallel with TUS upload.
     //
     // Wall-clock saving for a typical 25-min lecture: TUS ~5 min,
