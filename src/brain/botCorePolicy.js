@@ -13,10 +13,6 @@ const {
   PAYMENTS_URL,
 } = require("../config/constants");
 
-const PRICE_MONTHLY =
-  process.env.SUBSCRIPTION_PRICE_MONTHLY_USD || "25";
-const PRICE_YEARLY =
-  process.env.SUBSCRIPTION_PRICE_YEARLY_USD || "59";
 const VODAFONE_CASH =
   process.env.VODAFONE_CASH_NUMBER || "01027007899";
 const SUPPORT_WHATSAPP_URL =
@@ -48,10 +44,10 @@ function buildSalesCorePolicy(opts = {}) {
 - التزم بنص قاعدة البيانات لسعر الاشتراك والكوبونات الخاصة به؛ لا تخترع أرقاماً.
 - فرق المقصد: «فيه كوبون للاشتراك؟» ≠ «عايز أتعلم أعمل كوبون» — الثاني بحث في الكتالوج عن كورسات.
 - لا توعد بعروض غير مذكورة في التعليمات المتغيرة.`
-    : `═══ اشتراك عام — شهري وسنوي (احتياطي من السيرفر حتى يضيف الأدمن صفاً في الجدول) ═══
-- لا توجد صفوف PRICING/BOT_DYNAMIC حالياً؛ استخدم مؤقتاً: اشتراك شهري ${PRICE_MONTHLY}$، سنوي ${PRICE_YEARLY}$ **للاشتراك الموحّد فقط**.
+    : `═══ اشتراك عام — شهري وسنوي ═══
+- لا توجد صفوف PRICING/BOT_DYNAMIC حالياً؛ ممنوع تذكر أى رقم لسعر الاشتراك: كل الأسعار على صفحة الاشتراك ${SUBSCRIPTION_URL}.
 - **أسعار الكورسات والدبلومات المفردة:** لا تذكر رقماً إلا إن ظهر في نتائج البحث من الجداول (حقل السعر في الكتالوج).
-- لو قال «مفيش اشتراك شهري» صحّح: يوجد شهري بـ ${PRICE_MONTHLY}$ (احتياطي) للاشتراك العام.
+- لو قال «مفيش اشتراك شهري» صحّح: يوجد اشتراك شهري وسنوي، والأسعار على صفحة الاشتراك.
 - كوبونات الاشتراك: لا تخترعها؛ تُضاف عبر الجدول لاحقاً.
 - فرق المقصد: كوبون المنصة للاشتراك ≠ تعلّم عمل كوبون (الثاني → كتالوج).`;
 
@@ -167,7 +163,5 @@ module.exports = {
   buildSalesCorePolicy,
   BOT_DYNAMIC_CATEGORY: "BOT_DYNAMIC",
   DB_PRICING_CATEGORIES,
-  PRICE_MONTHLY,
-  PRICE_YEARLY,
   SUPPORT_WHATSAPP_URL,
 };
